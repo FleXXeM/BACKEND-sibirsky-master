@@ -1,0 +1,30 @@
+{
+  "name": "backend-vite-siberskymaster",
+  "version": "1.0.0",
+  "description": "ЦРМ система",
+  "main": "src/index.js",
+  "scripts": {
+    "dev": "nodemon src/index.js",
+    "start": "node src/index.js",
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/FleXXeM/backend-vite-siberskymaster.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "bugs": {
+    "url": "https://github.com/FleXXeM/backend-vite-siberskymaster/issues"
+  },
+  "homepage": "https://github.com/FleXXeM/backend-vite-siberskymaster#readme",
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^5.2.1"
+  },
+  "devDependencies": {
+    "nodemon": "^3.1.11"
+  }
+}
