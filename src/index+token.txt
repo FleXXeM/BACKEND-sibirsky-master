@@ -1,0 +1,104 @@
+const express = require('express');
+const cors = require('cors');
+
+const app = express();
+const port = 5001;
+
+app.use(cors({
+  origin: 'http://localhost:5173',
+  credentials: true
+}));
+app.use(express.json());
+
+// временный «пользователь» для входа
+const USER = {
+  login: 'admin',
+  password: '123456',
+  token: 'test-token-123' // фейковый токен для примера
+};
+
+let clients = [
+  { id: 1, name: 'Иван Иванов', phone: '+7 900 000-00-01', note: 'Любит светлую мебель' },
+  { id: 2, name: 'Мария Петрова', phone: '+7 900 000-00-02', note: 'Просила счёт по email' }
+];
+
+// список клиентов
+app.get('/api/clients', (req, res) => {
+  res.json(clients);
+});
+
+// создание клиента
+app.post('/api/clients', (req, res) => {
+  const { name, phone, note } = req.body;
+
+  if (!name || !phone) {
+    return res.status(400).json({ error: 'Имя и телефон обязательны' });
+  }
+
+  const newClient = {
+    id: clients.length ? Math.max(...clients.map(c => c.id)) + 1 : 1,
+    name,
+    phone,
+    note: note || ''
+  };
+
+  clients.push(newClient);
+  res.status(201).json(newClient);
+});
+
+// обновление клиента
+app.put('/api/clients/:id', (req, res) => {
+  const id = Number(req.params.id);
+  const { name, phone, note } = req.body;
+
+  const index = clients.findIndex(c => c.id === id);
+  if (index === - 1) {
+    return res.status(404).json({ error: 'Клиент не найден' });
+  }
+
+  clients[index] = {
+    ...clients[index],
+    name: name ?? clients[index].name,
+    phone: phone ?? clients[index].phone,
+    note: note ?? clients[index].note
+  };
+
+  res.json(clients[index]);
+});
+
+// удаление клиента
+app.delete('/api/clients/:id', (req, res) => {
+  const id = Number(req.params.id);
+
+  const index = clients.findIndex(c => c.id === id);
+  if (index === -1) {
+    return res.status(404).json({ error: 'Клиент не найден' });
+  }
+
+  const deleted = clients[index];
+  clients = clients.filter(c => c.id !== id);
+
+  res.json(deleted);
+});
+
+app.get('/api/health', (req, res) => {
+  res.json({ status: 'ok' });
+});
+
+// вход в систему
+app.post('/api/auth/login', (req, res) => {
+  const { login, password } = req.body;
+
+  if (login === USER.login && password === USER.password) {
+    return res.json({
+      token: USER.token,
+      user: { login: USER.login }
+    });
+  }
+
+  return res.status(401).json({ error: 'Неверный логин или пароль' });
+});
+
+app.listen(port, () => {
+  console.log(`Backend running on http://localhost:${port}`);
+});
