@@ -6,7 +6,8 @@ const app = express();
 const port = 5001;
 
 app.use(cors({ origin: 'http://localhost:5173', credentials: true }));
-app.use(express.json());
+app.use(express.json({ limit: '50mb' }));
+app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
 // 🟢 Подключение БД + СОЗДАНИЕ ВСЕХ ТАБЛИЦ
 const db = new sqlite3.Database('crm.db', (err) => {
@@ -46,7 +47,24 @@ const db = new sqlite3.Database('crm.db', (err) => {
       FOREIGN KEY (parent_id) REFERENCES categories (id)
     )`, (err) => {
     if (err) console.error('❌ Ошибка categories:', err.message);
-    else console.log('✅ Таблица categories готова');
+    else {
+      console.log('✅ Таблица categories готова');
+      // Категории по умолчанию (slug совпадает с фронтом: data/categories)
+      const defaultCategories = [
+        { name: 'Столы', slug: 'tables' },
+        { name: 'Шкафы, комоды', slug: 'cabinets' },
+        { name: 'Стулья', slug: 'chairs' },
+        { name: 'Оригинальные изделия', slug: 'original' },
+        { name: 'Кухонный гарнитур', slug: 'kitchen' },
+      ];
+      defaultCategories.forEach((cat, i) => {
+        db.run(
+          'INSERT OR IGNORE INTO categories (name, slug, sort_order) VALUES (?, ?, ?)',
+          [cat.name, cat.slug, i],
+          (e) => { if (e) console.error('Категория:', e.message); }
+        );
+      });
+    }
   });
 
   // 3. Таблица товаров
@@ -82,6 +100,32 @@ const db = new sqlite3.Database('crm.db', (err) => {
     )`, (err) => {
     if (err) console.error('❌ Ошибка product_images:', err.message);
     else console.log('✅ Таблица product_images готова');
+  });
+
+  // 5. Таблица запросов проектов (брифы с сайта «Производство»)
+  db.run(`
+    CREATE TABLE IF NOT EXISTS project_requests (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      title TEXT NOT NULL,
+      task_tags TEXT,
+      description TEXT,
+      budget TEXT,
+      images_json TEXT,
+      name TEXT NOT NULL,
+      company TEXT,
+      phone TEXT,
+      email TEXT NOT NULL,
+      comment TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )`, (err) => {
+    if (err) console.error('❌ Ошибка project_requests:', err.message);
+    else console.log('✅ Таблица project_requests готова');
+  });
+  // Миграция: добавляем колонку images_json, если её ещё нет
+  db.run('ALTER TABLE project_requests ADD COLUMN images_json TEXT', (err) => {
+    if (err && !String(err.message).includes('duplicate column name')) {
+      console.error('❌ Ошибка миграции project_requests.images_json:', err.message);
+    }
   });
 });
 
@@ -215,16 +259,35 @@ app.get('/api/products', (req, res) => {
 
 // 🟢 POST ТОВАР (🎯 ГЛАВНЫЙ ФИКС!)
 app.post('/api/products', (req, res) => {
-  const { name, description, category_id, price, old_price, material, dimensions, stock, images = [] } = req.body;
+  let { name, description, category_id, category_slug, price, old_price, material, dimensions, stock, images = [] } = req.body;
   
-  console.log('📤 Создание товара:', { name, category_id, price, images: images.length });
-  
-  // Проверяем обязательные поля
-  if (!name || !category_id || !price || price <= 0) {
-    return res.status(400).json({ error: 'Заполните название, категорию и цену' });
-  }
-  
-  db.run(
+  // Если передан slug категории (строка) — находим id по slug
+  const resolveCategoryId = (done) => {
+    if (category_id != null && Number.isInteger(Number(category_id))) {
+      return done(null, Number(category_id));
+    }
+    const slug = category_slug || category_id;
+    if (!slug) return done(null, null);
+    db.get('SELECT id FROM categories WHERE slug = ?', [String(slug)], (err, row) => {
+      if (err) return done(err, null);
+      done(null, row ? row.id : null);
+    });
+  };
+
+  resolveCategoryId((err, resolvedCategoryId) => {
+    if (err) return res.status(500).json({ error: err.message });
+    category_id = resolvedCategoryId;
+
+    console.log('📤 Создание товара:', { name, category_id, price, images: images.length });
+
+    if (!name || category_id == null || !price || price <= 0) {
+      const msg = category_id == null && (category_slug || req.body.category_id)
+        ? 'Категория не найдена в БД. Перезапустите бэкенд, чтобы подгрузить категории по умолчанию.'
+        : 'Заполните название, категорию и цену';
+      return res.status(400).json({ error: msg });
+    }
+
+    db.run(
     `INSERT INTO products (name, description, category_id, price, old_price, material, dimensions, stock)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     [name, description || null, category_id, price, old_price || null, material || null, dimensions || null, stock || 0],
@@ -253,6 +316,56 @@ app.post('/api/products', (req, res) => {
       }
       
       res.json({ id: productId, message: 'Товар добавлен успешно!' });
+    }
+  );
+  });
+});
+
+// 🟢 POST запрос проекта из формы «Заказать проект»
+app.post('/api/project-requests', (req, res) => {
+  const {
+    title,
+    taskTags = [],
+    description,
+    budget,
+    images = [],
+    name,
+    company,
+    phone,
+    email,
+    comment,
+  } = req.body;
+
+  if (!title || !name || !email) {
+    return res.status(400).json({ error: 'Заполните название проекта, имя и email' });
+  }
+
+  const task_tags = Array.isArray(taskTags) ? taskTags.join(',') : (taskTags || null);
+  const images_json = Array.isArray(images) && images.length ? JSON.stringify(images) : null;
+
+  db.run(
+    `INSERT INTO project_requests (title, task_tags, description, budget, images_json, name, company, phone, email, comment)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [title, task_tags, description || null, budget || null, images_json, name, company || null, phone || null, email, comment || null],
+    function(err) {
+      if (err) {
+        console.error('❌ Ошибка project_requests:', err);
+        return res.status(500).json({ error: err.message });
+      }
+      res.status(201).json({ id: this.lastID, message: 'Запрос проекта сохранён' });
+    }
+  );
+});
+
+// 🟢 GET список запросов проектов (для CRM)
+app.get('/api/project-requests', (req, res) => {
+  db.all(
+    `SELECT id, title, task_tags, description, budget, images_json, name, company, phone, email, comment, created_at
+     FROM project_requests
+     ORDER BY created_at DESC`,
+    (err, rows) => {
+      if (err) return res.status(500).json({ error: err.message });
+      res.json(rows);
     }
   );
 });
