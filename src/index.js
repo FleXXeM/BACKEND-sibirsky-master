@@ -32,6 +32,28 @@ const db = new sqlite3.Database('crm.db', (err) => {
     else console.log('✅ Таблица clients готова');
   });
 
+  // 1a. Таблица адресов клиентов (несколько адресов на одного клиента)
+  db.run(`
+    CREATE TABLE IF NOT EXISTS client_addresses (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      client_id INTEGER NOT NULL,
+      label TEXT,
+      city TEXT,
+      street TEXT,
+      house TEXT,
+      building TEXT,
+      apartment TEXT,
+      postcode TEXT,
+      entrance TEXT,
+      floor TEXT,
+      is_default INTEGER DEFAULT 0,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (client_id) REFERENCES clients (id) ON DELETE CASCADE
+    )`, (err) => {
+    if (err) console.error('❌ Ошибка client_addresses:', err.message);
+    else console.log('✅ Таблица client_addresses готова');
+  });
+
   // 2. Таблица категорий
   db.run(`
     CREATE TABLE IF NOT EXISTS categories (
@@ -120,6 +142,20 @@ const db = new sqlite3.Database('crm.db', (err) => {
     )`, (err) => {
     if (err) console.error('❌ Ошибка project_requests:', err.message);
     else console.log('✅ Таблица project_requests готова');
+  });
+
+  // 6. Таблица пользователей для авторизации
+  db.run(`
+    CREATE TABLE IF NOT EXISTS auth_users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      email TEXT UNIQUE NOT NULL,
+      password TEXT NOT NULL,
+      client_id INTEGER,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (client_id) REFERENCES clients (id)
+    )`, (err) => {
+    if (err) console.error('❌ Ошибка auth_users:', err.message);
+    else console.log('✅ Таблица auth_users готова');
   });
   // Миграция: добавляем колонку images_json, если её ещё нет
   db.run('ALTER TABLE project_requests ADD COLUMN images_json TEXT', (err) => {
@@ -259,7 +295,7 @@ app.get('/api/products', (req, res) => {
 
 // 🟢 POST ТОВАР (🎯 ГЛАВНЫЙ ФИКС!)
 app.post('/api/products', (req, res) => {
-  let { name, description, category_id, category_slug, price, old_price, material, dimensions, stock, images = [] } = req.body;
+  let { name, description, category_id, category_slug, price, old_price, material, dimensions, stock, status, images = [] } = req.body;
   
   // Если передан slug категории (строка) — находим id по slug
   const resolveCategoryId = (done) => {
@@ -287,10 +323,12 @@ app.post('/api/products', (req, res) => {
       return res.status(400).json({ error: msg });
     }
 
+    const finalStatus = typeof status === 'string' && status.length ? status : 'available';
+
     db.run(
-    `INSERT INTO products (name, description, category_id, price, old_price, material, dimensions, stock)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    [name, description || null, category_id, price, old_price || null, material || null, dimensions || null, stock || 0],
+    `INSERT INTO products (name, description, category_id, price, old_price, material, dimensions, stock, status)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [name, description || null, category_id, price, old_price || null, material || null, dimensions || null, stock || 0, finalStatus],
     function(err) {
       if (err) {
         console.error('❌ Ошибка создания товара:', err);
@@ -370,6 +408,218 @@ app.get('/api/project-requests', (req, res) => {
   );
 });
 
+// 🟢 Регистрация пользователя (создаёт запись в clients)
+app.post('/api/auth/register', (req, res) => {
+  const { full_name, email, phone, password } = req.body;
+  if (!full_name || !email || !password) {
+    return res.status(400).json({ error: 'Укажите ФИО, email и пароль' });
+  }
+
+  db.get('SELECT id FROM auth_users WHERE email = ?', [email], (err, row) => {
+    if (err) return res.status(500).json({ error: err.message });
+    if (row) return res.status(409).json({ error: 'Пользователь с таким email уже существует' });
+
+    const parts = full_name.trim().split(/\s+/);
+    const first_name = parts[0] || '';
+    const last_name = parts.slice(1).join(' ') || first_name;
+
+    db.run(
+      `INSERT INTO clients (first_name, middle_name, last_name, email, phone, city, street, house, building, apartment, postcode, entrance, floor)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [first_name, null, last_name, email, phone || null, null, null, null, null, null, null, null, null],
+      function(clientErr) {
+        if (clientErr) return res.status(500).json({ error: clientErr.message });
+
+        const client_id = this.lastID;
+        db.run(
+          'INSERT INTO auth_users (email, password, client_id) VALUES (?, ?, ?)',
+          [email, password, client_id],
+          function(authErr) {
+            if (authErr) return res.status(500).json({ error: authErr.message });
+            const fullNameForResponse = [first_name, last_name].filter(Boolean).join(' ');
+            res.status(201).json({
+              client_id,
+              email,
+              full_name: fullNameForResponse,
+              phone: phone || null,
+            });
+          }
+        );
+      }
+    );
+  });
+});
+
+// 🟢 Вход по email и паролю
+app.post('/api/auth/login', (req, res) => {
+  const { login, password } = req.body;
+  if (!login || !password) {
+    return res.status(400).json({ error: 'Укажите email и пароль' });
+  }
+
+  db.get(
+    `SELECT a.id, a.email, a.password, a.client_id,
+            c.first_name, c.middle_name, c.last_name, c.phone
+     FROM auth_users a
+     LEFT JOIN clients c ON a.client_id = c.id
+     WHERE a.email = ?`,
+    [login],
+    (err, user) => {
+      if (err) return res.status(500).json({ error: err.message });
+      if (!user || user.password !== password) {
+        return res.status(401).json({ error: 'Неверный email или пароль' });
+      }
+      const fullName =
+        [user.first_name, user.middle_name, user.last_name]
+          .filter(Boolean)
+          .join(' ') || null;
+      res.json({
+        success: true,
+        email: user.email,
+        client_id: user.client_id,
+        full_name: fullName,
+        phone: user.phone || null,
+      });
+    }
+  );
+});
+
+// 🟡 Адреса клиентов (мульти-адреса для доставки)
+app.get('/api/client-addresses', (req, res) => {
+  const { client_id } = req.query;
+  if (!client_id) {
+    return res.status(400).json({ error: 'client_id обязателен' });
+  }
+  db.all(
+    `SELECT id, client_id, label, city, street, house, building, apartment,
+            postcode, entrance, floor, is_default, created_at
+     FROM client_addresses
+     WHERE client_id = ?
+     ORDER BY is_default DESC, created_at DESC`,
+    [client_id],
+    (err, rows) => {
+      if (err) return res.status(500).json({ error: err.message });
+      res.json(rows);
+    }
+  );
+});
+
+app.post('/api/client-addresses', (req, res) => {
+  const {
+    client_id,
+    label,
+    city,
+    street,
+    house,
+    building,
+    apartment,
+    postcode,
+    entrance,
+    floor,
+    is_default,
+  } = req.body;
+
+  if (!client_id) {
+    return res.status(400).json({ error: 'client_id обязателен' });
+  }
+
+  const insertAddress = () => {
+    db.run(
+      `INSERT INTO client_addresses
+       (client_id, label, city, street, house, building, apartment, postcode, entrance, floor, is_default)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        client_id,
+        label || null,
+        city || null,
+        street || null,
+        house || null,
+        building || null,
+        apartment || null,
+        postcode || null,
+        entrance || null,
+        floor || null,
+        is_default ? 1 : 0,
+      ],
+      function(err) {
+        if (err) return res.status(500).json({ error: err.message });
+        res.status(201).json({ id: this.lastID });
+      }
+    );
+  };
+
+  if (is_default) {
+    db.run(
+      'UPDATE client_addresses SET is_default = 0 WHERE client_id = ?',
+      [client_id],
+      (err) => {
+        if (err) return res.status(500).json({ error: err.message });
+        insertAddress();
+      }
+    );
+  } else {
+    insertAddress();
+  }
+});
+
+app.put('/api/client-addresses/:id', (req, res) => {
+  const { id } = req.params;
+  const {
+    label,
+    city,
+    street,
+    house,
+    building,
+    apartment,
+    postcode,
+    entrance,
+    floor,
+    is_default,
+    client_id,
+  } = req.body;
+
+  const updateAddress = () => {
+    db.run(
+      `UPDATE client_addresses
+       SET label = ?, city = ?, street = ?, house = ?, building = ?,
+           apartment = ?, postcode = ?, entrance = ?, floor = ?, is_default = COALESCE(?, is_default)
+       WHERE id = ?`,
+      [
+        label || null,
+        city || null,
+        street || null,
+        house || null,
+        building || null,
+        apartment || null,
+        postcode || null,
+        entrance || null,
+        floor || null,
+        typeof is_default === 'number' || typeof is_default === 'boolean'
+          ? (is_default ? 1 : 0)
+          : null,
+        id,
+      ],
+      function(err) {
+        if (err) return res.status(500).json({ error: err.message });
+        res.json({ updated: this.changes });
+      }
+    );
+  };
+
+  if (is_default && client_id) {
+    db.run(
+      'UPDATE client_addresses SET is_default = 0 WHERE client_id = ?',
+      [client_id],
+      (err) => {
+        if (err) return res.status(500).json({ error: err.message });
+        updateAddress();
+      }
+    );
+  } else {
+    updateAddress();
+  }
+});
+
 // 🟢 GET товар по ID
 app.get('/api/products/:id', (req, res) => {
   const { id } = req.params;
@@ -387,14 +637,14 @@ app.get('/api/products/:id', (req, res) => {
 // 🟢 PUT обновить товар
 app.put('/api/products/:id', (req, res) => {
   const { id } = req.params;
-  const { name, description, category_id, price, old_price, material, dimensions, stock } = req.body;
+  const { name, description, category_id, price, old_price, material, dimensions, stock, status } = req.body;
   
   db.run(
     `UPDATE products SET 
      name = ?, description = ?, category_id = ?, price = ?, old_price = ?,
-     material = ?, dimensions = ?, stock = ?, updated_at = CURRENT_TIMESTAMP
+     material = ?, dimensions = ?, stock = ?, status = ?, updated_at = CURRENT_TIMESTAMP
      WHERE id = ?`,
-    [name, description || null, category_id, price, old_price || null, material || null, dimensions || null, stock || 0, id],
+    [name, description || null, category_id, price, old_price || null, material || null, dimensions || null, stock || 0, status || 'available', id],
     function(err) {
       if (err) return res.status(500).json({ error: err.message });
       res.json({ updated: this.changes, message: 'Товар обновлен' });
