@@ -163,6 +163,13 @@ const db = new sqlite3.Database('crm.db', (err) => {
       console.error('❌ Ошибка миграции project_requests.images_json:', err.message);
     }
   });
+  // Нормализация: product.category_id как slug (строка) → числовой id категории
+  db.run(
+    `UPDATE products SET category_id = (SELECT id FROM categories WHERE slug = products.category_id LIMIT 1) WHERE typeof(category_id) = 'text'`,
+    (err) => {
+      if (err) console.error('❌ Ошибка миграции products.category_id:', err.message);
+    }
+  );
 });
 
 // 🟡 КЛИЕНТЫ (CRUD)
@@ -251,7 +258,7 @@ app.get('/api/products', (req, res) => {
         ROUND(100 - (p.price/p.old_price)*100) || '%' 
       ELSE NULL END AS discount
     FROM products p 
-    JOIN categories c ON p.category_id = c.id
+    LEFT JOIN categories c ON (c.id = p.category_id OR (typeof(p.category_id) = 'text' AND c.slug = p.category_id))
   `;
   let params = [];
   
@@ -279,15 +286,14 @@ app.get('/api/products', (req, res) => {
       const imagesByProduct = {};
       images.forEach(img => {
         if (!imagesByProduct[img.product_id]) imagesByProduct[img.product_id] = [];
-        imagesByProduct[img.product_id].push(img);
+        imagesByProduct[img.product_id].push({ ...img, url: img.image_url });
       });
-      
+
       const result = products.map(product => ({
         ...product,
-        images: imagesByProduct[product.id] || [],
-        availableColors: [...new Set(imagesByProduct[product.id]?.map(img => img.color) || [])]
+        images: imagesByProduct[product.id] || []
       }));
-      
+
       res.json(result);
     });
   });
@@ -341,10 +347,16 @@ app.post('/api/products', (req, res) => {
       // Добавляем изображения
       if (images && images.length > 0) {
         images.forEach((img, index) => {
-          if (img.url && img.color) {
+          // фронт сейчас может не передавать цвет — подставляем дефолтный,
+          // иначе картинка вообще не сохранится
+          if (img && img.url) {
+            const color = img.color && String(img.color).trim().length > 0
+              ? String(img.color).trim()
+              : 'универсальный';
+
             db.run(
               'INSERT INTO product_images (product_id, image_url, color, is_main) VALUES (?, ?, ?, ?)',
-              [productId, img.url, img.color, img.is_main ? 1 : (index === 0 ? 1 : 0)],
+              [productId, img.url, color, img.is_main ? 1 : (index === 0 ? 1 : 0)],
               function(err) {
                 if (err) console.error('❌ Ошибка изображения:', err);
               }
@@ -629,16 +641,17 @@ app.get('/api/products/:id', (req, res) => {
     
     db.all('SELECT * FROM product_images WHERE product_id = ? ORDER BY is_main DESC', [id], (err, images) => {
       if (err) return res.status(500).json({ error: err.message });
-      res.json({ ...product, images });
+      const imagesWithUrl = (images || []).map(img => ({ ...img, url: img.image_url }));
+      res.json({ ...product, images: imagesWithUrl });
     });
   });
 });
 
-// 🟢 PUT обновить товар
+// 🟢 PUT обновить товар (включая изображения)
 app.put('/api/products/:id', (req, res) => {
   const { id } = req.params;
-  const { name, description, category_id, price, old_price, material, dimensions, stock, status } = req.body;
-  
+  const { name, description, category_id, price, old_price, material, dimensions, stock, status, images = [] } = req.body;
+
   db.run(
     `UPDATE products SET 
      name = ?, description = ?, category_id = ?, price = ?, old_price = ?,
@@ -647,7 +660,29 @@ app.put('/api/products/:id', (req, res) => {
     [name, description || null, category_id, price, old_price || null, material || null, dimensions || null, stock || 0, status || 'available', id],
     function(err) {
       if (err) return res.status(500).json({ error: err.message });
-      res.json({ updated: this.changes, message: 'Товар обновлен' });
+
+      db.run('DELETE FROM product_images WHERE product_id = ?', [id], function(delErr) {
+        if (delErr) return res.status(500).json({ error: delErr.message });
+
+        const toInsert = (images || []).filter(img => img && img.url);
+        if (toInsert.length === 0) return res.json({ updated: 1, message: 'Товар обновлен' });
+
+        let done = 0;
+        toInsert.forEach((img, index) => {
+          const color = img.color && String(img.color).trim().length > 0
+            ? String(img.color).trim()
+            : 'универсальный';
+          db.run(
+            'INSERT INTO product_images (product_id, image_url, color, is_main) VALUES (?, ?, ?, ?)',
+            [id, img.url, color, img.is_main ? 1 : (index === 0 ? 1 : 0)],
+            function(insErr) {
+              if (insErr) console.error('❌ Ошибка изображения при обновлении:', insErr);
+              done++;
+              if (done === toInsert.length) res.json({ updated: 1, message: 'Товар обновлен' });
+            }
+          );
+        });
+      });
     }
   );
 });
